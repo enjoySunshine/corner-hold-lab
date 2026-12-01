@@ -323,7 +323,7 @@ describe( 'NavMesh', function () {
 
 		} );
 
-		it( 'should prevent any movement if the new position lies outside of the navMesh', function () {
+		it( 'should stop the entity at the intersection with the border if the new position lies outside of the navMesh', function () {
 
 			const from = new Vector3( 0.5, 0, 0.5 );
 			const to = new Vector3( 2, 0, - 1 );
@@ -332,8 +332,82 @@ describe( 'NavMesh', function () {
 
 			const newRegion = navMesh.clampMovement( currentRegion, from, to, clampedPosition );
 
-			expect( clampedPosition ).to.deep.equal( { x: 0.5, y: 0, z: 0.5 } );
+			// the movement segment intersects the border between "p1" and the outside
+			// at ( 1, 0, 0 ) instead of sticking to the start position
+
+			expect( clampedPosition ).to.deep.equal( { x: 1, y: 0, z: 0 } );
 			expect( newRegion ).to.equal( p1 );
+
+		} );
+
+		it( 'should stop at the border intersection when moving diagonally towards a corner', function () {
+
+			const from = new Vector3( 0.5, 0, 0.5 );
+			const to = new Vector3( - 1, 0, - 1 );
+			const clampedPosition = new Vector3();
+			const currentRegion = navMesh.getRegionForPoint( from );
+
+			const newRegion = navMesh.clampMovement( currentRegion, from, to, clampedPosition );
+
+			expect( clampedPosition ).to.deep.equal( { x: 0, y: 0, z: 0 } );
+			expect( newRegion ).to.equal( p1 );
+
+		} );
+
+		it( 'should stop at the border intersection for an axis-aligned movement', function () {
+
+			const from = new Vector3( 0.5, 0, 0.5 );
+			const to = new Vector3( 0.5, 0, - 0.5 );
+			const clampedPosition = new Vector3();
+			const currentRegion = navMesh.getRegionForPoint( from );
+
+			const newRegion = navMesh.clampMovement( currentRegion, from, to, clampedPosition );
+
+			expect( clampedPosition ).to.deep.equal( { x: 0.5, y: 0, z: 0 } );
+			expect( newRegion ).to.equal( p1 );
+
+		} );
+
+		it( 'should write the border intersection so that a subsequent path starts there', function () {
+
+			const from = new Vector3( 0.5, 0, 0.5 );
+			const to = new Vector3( - 1, 0, - 1 );
+			const clampedPosition = new Vector3();
+			const currentRegion = navMesh.getRegionForPoint( from );
+
+			navMesh.clampMovement( currentRegion, from, to, clampedPosition );
+
+			// the clamped position lies on the border and is considered inside the navMesh
+
+			expect( navMesh.getRegionForPoint( clampedPosition, navMesh.epsilonContainsTest ) ).to.equal( p1 );
+			expect( clampedPosition ).to.deep.equal( { x: 0, y: 0, z: 0 } );
+
+			// a new path from the clamped position uses the intersection as its start
+
+			const path = navMesh.findPath( clampedPosition, new Vector3( 0.5, 0, 0.5 ) );
+
+			expect( path ).to.have.lengthOf( 2 );
+			expect( path[ 0 ] ).to.deep.equal( clampedPosition );
+
+		} );
+
+		it( 'should stop at the border intersection when a spatial index is used', function () {
+
+			const spatialIndex = new CellSpacePartitioning( width, height, depth, cellsX, cellsY, cellsZ );
+			navMesh.spatialIndex = spatialIndex;
+			navMesh.updateSpatialIndex();
+
+			const from = new Vector3( 0.5, 0, 0.5 );
+			const to = new Vector3( 2, 0, - 1 );
+			const clampedPosition = new Vector3();
+			const currentRegion = navMesh.getRegionForPoint( from );
+
+			const newRegion = navMesh.clampMovement( currentRegion, from, to, clampedPosition );
+
+			expect( clampedPosition ).to.deep.equal( { x: 1, y: 0, z: 0 } );
+			expect( newRegion ).to.equal( p1 );
+
+			navMesh.spatialIndex = null;
 
 		} );
 

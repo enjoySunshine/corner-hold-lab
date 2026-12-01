@@ -1,0 +1,408 @@
+<html lang="en">
+	<head>
+		<title>Yuka | Navmesh Border Clamping</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<link rel="stylesheet" type="text/css" href="../../lib/styles.css">
+		<style>
+			#info {
+				top: 10px;
+				font-size: 14px;
+				line-height: 1.4;
+			}
+
+			#info table {
+				margin: 10px auto 0 auto;
+				border-collapse: collapse;
+				font-size: 13px;
+			}
+
+			#info td,
+			#info th {
+				padding: 2px 10px;
+				border-top: 1px solid rgba( 255, 255, 255, 0.3 );
+			}
+
+			#info tbody tr:nth-child( even ) {
+				background-color: rgba( 255, 255, 255, 0.08 );
+			}
+		</style>
+	</head>
+<body>
+
+	<section id="info">
+		<p>
+			Top-down view of a 4 x 4 walkable square with corners (0,0), (4,0), (0,4), (4,4).<br/>
+			One point walks the four steps below one after another. When a target lies outside
+			the square, the point stops at the intersection with the border.<br/>
+			<span style="color:#0000ff">Blue</span>: retained path (0.5, 0.5) → (3.5, 3.5).
+			<span style="color:#00aa00">Green</span>: path re-searched from the clamped position.
+			Press a key or click to restart.
+		</p>
+		<table id="steps">
+			<thead>
+				<tr><th>step</th><th>start → target</th><th>clamped</th><th>in navMesh</th><th>path start</th></tr>
+			</thead>
+			<tbody></tbody>
+		</table>
+	</section>
+
+	<script type="module">
+
+		import * as YUKA from '../../../build/yuka.module.js';
+		import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.109/build/three.module.js';
+
+		// the four steps of the point. The two targets outside of the square have to be
+		// clamped to the border, the other two already end up on the border.
+
+		const steps = [
+			{ from: [ 0.5, 0.2 ], to: [ - 1, 0.2 ] },
+			{ from: [ 0.5, 0.2 ], to: [ - 1, - 1 ] },
+			{ from: [ 0.4, 2 ], to: [ - 1, 2 ] },
+			{ from: [ 2, 1 ], to: [ 2, - 2 ] }
+		];
+
+		const stepDuration = 0.7;
+		const pauseDuration = 0.5;
+
+		let renderer, scene, camera, clock;
+
+		let navMesh;
+
+		let point, movementHelper, retainedPathHelper, clampedPathHelper;
+
+		// the path from (0.5, 0.5) to (3.5, 3.5) is computed once and kept
+
+		const retainedPath = [];
+
+		let stepIndex = 0;
+		let stepTime = 0;
+		let stepState = 'run';
+
+		const startPosition = new YUKA.Vector3();
+		const endPosition = new YUKA.Vector3();
+		const clampedPosition = new YUKA.Vector3();
+
+		init();
+
+		//
+
+		function init() {
+
+			scene = new THREE.Scene();
+			scene.background = new THREE.Color( 0xa0a0a0 );
+
+			// top-down camera. "up" points along negative z so the square reads like a plan view
+
+			camera = new THREE.OrthographicCamera( - 3, 3, 3, - 3, 0.1, 100 );
+			camera.position.set( 2, 10, 2 );
+			camera.up.set( 0, 0, - 1 );
+			camera.lookAt( 2, 0, 2 );
+
+			clock = new THREE.Clock();
+
+			//
+
+			scene.add( new THREE.HemisphereLight( 0xffffff, 0x444444, 0.8 ) );
+
+			const dirLight = new THREE.DirectionalLight( 0xffffff, 0.6 );
+			dirLight.position.set( 0, 20, 10 );
+			scene.add( dirLight );
+
+			// build the navmesh: a 4 x 4 square made of two triangles
+
+			navMesh = createNavMesh();
+
+			scene.add( createNavMeshHelper() );
+			scene.add( createBorderHelper() );
+
+			// the point that walks the steps
+
+			const pointGeometry = new THREE.SphereBufferGeometry( 0.09, 16, 16 );
+			point = new THREE.Mesh( pointGeometry, new THREE.MeshBasicMaterial( { color: 0xff0000 } ) );
+			scene.add( point );
+
+			// dashed line showing the attempted movement of the current step
+
+			movementHelper = new THREE.Line(
+				new THREE.BufferGeometry(),
+				new THREE.LineDashedMaterial( { color: 0xff8800, dashSize: 0.1, gapSize: 0.1 } )
+			);
+			scene.add( movementHelper );
+
+			// the retained path is kept and visualized for the whole session
+
+			retainedPathHelper = new THREE.Line(
+				new THREE.BufferGeometry(),
+				new THREE.LineBasicMaterial( { color: 0x0000ff } )
+			);
+			scene.add( retainedPathHelper );
+
+			// the path searched from the clamped position
+
+			clampedPathHelper = new THREE.Line(
+				new THREE.BufferGeometry(),
+				new THREE.LineBasicMaterial( { color: 0x00aa00 } )
+			);
+			scene.add( clampedPathHelper );
+
+			//
+
+			renderer = new THREE.WebGLRenderer( { antialias: true } );
+			renderer.setPixelRatio( window.devicePixelRatio );
+			renderer.setSize( window.innerWidth, window.innerHeight );
+			document.body.appendChild( renderer.domElement );
+
+			//
+
+			window.addEventListener( 'resize', onWindowResize, false );
+			document.addEventListener( 'pointerdown', restart, false );
+			window.addEventListener( 'keydown', restart, false );
+
+			// compute the retained reference path
+
+			const path = navMesh.findPath(
+				new YUKA.Vector3( 0.5, 0, 0.5 ),
+				new YUKA.Vector3( 3.5, 0, 3.5 )
+			);
+
+			for ( const point of path ) retainedPath.push( point );
+
+			retainedPathHelper.geometry.dispose();
+			retainedPathHelper.geometry = new THREE.BufferGeometry().setFromPoints(
+				retainedPath.map( point => new THREE.Vector3( point.x, 0.02, point.z ) )
+			);
+
+			restart();
+
+			// render loop
+
+			animate();
+
+		}
+
+		function createNavMesh() {
+
+			const p1 = new YUKA.Polygon().fromContour( [
+				new YUKA.Vector3( 0, 0, 0 ),
+				new YUKA.Vector3( 0, 0, 4 ),
+				new YUKA.Vector3( 4, 0, 4 )
+			] );
+
+			const p2 = new YUKA.Polygon().fromContour( [
+				new YUKA.Vector3( 0, 0, 0 ),
+				new YUKA.Vector3( 4, 0, 4 ),
+				new YUKA.Vector3( 4, 0, 0 )
+			] );
+
+			return new YUKA.NavMesh().fromPolygons( [ p1, p2 ] );
+
+		}
+
+		function createNavMeshHelper() {
+
+			const group = new THREE.Group();
+
+			const material = new THREE.MeshBasicMaterial( {
+				color: 0xffffff,
+				transparent: true,
+				opacity: 0.35,
+				side: THREE.DoubleSide,
+				depthWrite: false
+			} );
+
+			for ( const region of navMesh.regions ) {
+
+				const contour = [];
+				region.getContour( contour );
+
+				const shape = new THREE.Shape();
+
+				for ( let i = 0, l = contour.length; i < l; i ++ ) {
+
+					const vertex = contour[ i ];
+
+					if ( i === 0 ) shape.moveTo( vertex.x, vertex.z );
+					else shape.lineTo( vertex.x, vertex.z );
+
+				}
+
+				const geometry = new THREE.ShapeBufferGeometry( shape );
+				geometry.rotateX( Math.PI / 2 );
+
+				group.add( new THREE.Mesh( geometry, material ) );
+
+			}
+
+			group.position.y = - 0.01;
+
+			return group;
+
+		}
+
+		function createBorderHelper() {
+
+			const points = [
+				new THREE.Vector3( 0, 0, 0 ),
+				new THREE.Vector3( 4, 0, 0 ),
+				new THREE.Vector3( 4, 0, 4 ),
+				new THREE.Vector3( 0, 0, 4 ),
+				new THREE.Vector3( 0, 0, 0 )
+			];
+
+			const geometry = new THREE.BufferGeometry().setFromPoints( points );
+			const material = new THREE.LineBasicMaterial( { color: 0x222222 } );
+
+			return new THREE.Line( geometry, material );
+
+		}
+
+		function restart() {
+
+			stepIndex = 0;
+			stepTime = 0;
+			stepState = 'run';
+
+			const tbody = document.querySelector( '#steps tbody' );
+			tbody.innerHTML = '';
+
+			clampedPathHelper.geometry.dispose();
+			clampedPathHelper.geometry = new THREE.BufferGeometry();
+
+			beginStep();
+
+		}
+
+		function beginStep() {
+
+			const step = steps[ stepIndex ];
+
+			startPosition.set( step.from[ 0 ], 0, step.from[ 1 ] );
+			endPosition.set( step.to[ 0 ], 0, step.to[ 1 ] );
+
+			// reset the point to the start position of the step
+
+			point.position.set( startPosition.x, 0.05, startPosition.z );
+
+			// show the attempted movement
+
+			movementHelper.geometry.dispose();
+			movementHelper.geometry = new THREE.BufferGeometry().setFromPoints( [
+				new THREE.Vector3( startPosition.x, 0.01, startPosition.z ),
+				new THREE.Vector3( endPosition.x, 0.01, endPosition.z )
+			] );
+			movementHelper.computeLineDistances();
+
+			// the current region is queried from the position the point actually has
+
+			const currentRegion = navMesh.getRegionForPoint( startPosition, navMesh.epsilonContainsTest );
+
+			// clamp the movement. The clamped position is written to "clampedPosition" and is
+			// the position of the point from now on (also used as the next start position).
+
+			navMesh.clampMovement( currentRegion, startPosition, endPosition, clampedPosition );
+
+			// query the navmesh again from the clamped position: it has to be considered inside
+
+			const regionFromClamped = navMesh.getRegionForPoint( clampedPosition, navMesh.epsilonContainsTest );
+
+			// search a path that starts exactly at the clamped position, not at the old
+			// start position. This keeps the clamp result and the path in sync.
+
+			const path = navMesh.findPath( clampedPosition, new YUKA.Vector3( 3.5, 0, 3.5 ) );
+
+			clampedPathHelper.geometry.dispose();
+			clampedPathHelper.geometry = new THREE.BufferGeometry().setFromPoints(
+				path.map( point => new THREE.Vector3( point.x, 0.03, point.z ) )
+			);
+
+			addStepRow( currentRegion, regionFromClamped, path );
+
+		}
+
+		function addStepRow( currentRegion, regionFromClamped, path ) {
+
+			const step = steps[ stepIndex ];
+			const row = document.createElement( 'tr' );
+
+			const format = ( x, z ) => `(${ x.toFixed( 2 ) }, ${ z.toFixed( 2 ) })`;
+
+			row.innerHTML =
+				`<td>${ stepIndex + 1 }</td>` +
+				`<td>${ format( step.from[ 0 ], step.from[ 1 ] ) } → ${ format( step.to[ 0 ], step.to[ 1 ] ) }</td>` +
+				`<td>${ format( clampedPosition.x, clampedPosition.z ) }</td>` +
+				`<td>${ regionFromClamped !== null ? 'yes' : 'no' }</td>` +
+				`<td>${ path.length > 0 ? format( path[ 0 ].x, path[ 0 ].z ) : '-' }</td>`;
+
+			row.title = `current region: ${ navMesh.regions.indexOf( currentRegion ) }`;
+
+			document.querySelector( '#steps tbody' ).appendChild( row );
+
+		}
+
+		function onWindowResize() {
+
+			const aspect = window.innerWidth / window.innerHeight;
+			const size = 5.5;
+
+			camera.left = - size * aspect * 0.5;
+			camera.right = size * aspect * 0.5;
+			camera.top = size * 0.5;
+			camera.bottom = - size * 0.5;
+			camera.updateProjectionMatrix();
+
+			renderer.setSize( window.innerWidth, window.innerHeight );
+
+		}
+
+		function animate() {
+
+			requestAnimationFrame( animate );
+
+			const delta = clock.getDelta();
+
+			stepTime += delta;
+
+			if ( stepState === 'run' ) {
+
+				// move the point from its start position to the clamped position
+
+				const t = Math.min( stepTime / stepDuration, 1 );
+
+				point.position.lerpVectors(
+					new THREE.Vector3( startPosition.x, 0.05, startPosition.z ),
+					new THREE.Vector3( clampedPosition.x, 0.05, clampedPosition.z ),
+					t
+				);
+
+				if ( t === 1 ) {
+
+					stepState = 'pause';
+					stepTime = 0;
+
+				}
+
+			} else if ( stepState === 'pause' ) {
+
+				if ( stepTime >= pauseDuration ) {
+
+					stepTime = 0;
+					stepState = 'run';
+
+					stepIndex ++;
+
+					if ( stepIndex < steps.length ) beginStep();
+					else stepState = 'done';
+
+				}
+
+			}
+
+			renderer.render( scene, camera );
+
+		}
+
+	</script>
+
+</body>
+</html>

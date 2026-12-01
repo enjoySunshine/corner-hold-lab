@@ -18156,9 +18156,17 @@
 	const newPosition = new Vector3();
 	const lineSegment$1 = new LineSegment();
 	const edges = new Array();
+	const regionsInRange = new Array();
+	const queryPosition = new Vector3();
+	const intersectionStart = new Vector3();
+	const intersectionEnd = new Vector3();
 	const closestBorderEdge = {
 		edge: null,
 		closestPoint: new Vector3()
+	};
+	const movementIntersection = {
+		edge: null,
+		point: new Vector3()
 	};
 
 	/**
@@ -18523,6 +18531,11 @@
 		* movement is clamped along the contour of the navigation mesh. The computational overhead
 		* of this method for complex navigation meshes can be reduced by using a spatial index.
 		*
+		* Unlike a pure projection onto the closest border edge, the method also computes the
+		* intersection between the movement segment (start to end position) and the border of the
+		* navigation mesh. This way the entity stops exactly where it would leave the navMesh instead
+		* of sticking to its start position.
+		*
 		* @param {Polygon} currentRegion - The current convex region of the game entity.
 		* @param {Vector3} startPosition - The original start position of the entity for the current simulation step.
 		* @param {Vector3} endPosition - The original end position of the entity for the current simulation step.
@@ -18539,7 +18552,25 @@
 
 				if ( currentRegion === null ) throw new Error( 'YUKA.NavMesh.clampMovement(): No current region available.' );
 
-				// determine closest border edge
+				// determine the intersection of the movement segment and the border of the navMesh
+
+				const intersectionEdge = this._getMovementIntersection( startPosition, endPosition, movementIntersection );
+
+				if ( intersectionEdge !== null ) {
+
+					// the entity is stopped exactly at the border, e.g. when moving diagonally
+					// towards a corner this point can lie on the border between two adjacent edges
+
+					clampPosition.copy( movementIntersection.point );
+
+					newRegion = this.getRegionForPoint( clampPosition, this.epsilonContainsTest );
+
+					return newRegion !== null ? newRegion : intersectionEdge.polygon;
+
+				}
+
+				// no intersection could be found (e.g. the start position already lies outside
+				// of the navMesh). In this case clamp the movement along the closest border edge.
 
 				this._getClosestBorderEdge( startPosition, closestBorderEdge );
 
@@ -18891,6 +18922,118 @@
 			}
 
 			return this;
+
+		}
+
+		// Determines the first border edge whose line segment intersects the movement segment
+		// from "startPosition" to "endPosition". The intersection point is stored in the given object.
+
+		_getMovementIntersection( startPosition, endPosition, movementIntersection ) {
+
+			let borderEdges;
+
+			if ( this.spatialIndex !== null ) {
+
+				edges.length = 0;
+
+				// use all regions that are close to the movement segment
+
+				queryPosition.addVectors( startPosition, endPosition ).multiplyScalar( 0.5 );
+				const queryRadius = startPosition.distanceTo( endPosition ) * 0.5 + this.spatialIndex.width / this.spatialIndex.cellsX;
+
+				this.spatialIndex.query( queryPosition, queryRadius, regionsInRange );
+
+				for ( let i = 0, l = regionsInRange.length; i < l; i ++ ) {
+
+					const region = regionsInRange[ i ];
+
+					let edge = region.edge;
+
+					do {
+
+						if ( edge.twin === null && edges.indexOf( edge ) === - 1 ) edges.push( edge );
+
+						edge = edge.next;
+
+					} while ( edge !== region.edge );
+
+				}
+
+				borderEdges = edges;
+
+			} else {
+
+				borderEdges = this._borderEdges;
+
+			}
+
+			//
+
+			const movementX = endPosition.x - startPosition.x;
+			const movementZ = endPosition.z - startPosition.z;
+
+			let intersectionEdge = null;
+			let minParameter = Infinity;
+			let intersectionParameter = 0;
+
+			for ( let i = 0, l = borderEdges.length; i < l; i ++ ) {
+
+				const edge = borderEdges[ i ];
+
+				const start = edge.prev.vertex;
+				const end = edge.vertex;
+
+				const edgeX = end.x - start.x;
+				const edgeZ = end.z - start.z;
+
+				const denominator = movementX * edgeZ - movementZ * edgeX;
+
+				// parallel segments never intersect
+
+				if ( Math.abs( denominator ) < 1e-10 ) continue;
+
+				const toStartX = start.x - startPosition.x;
+				const toStartZ = start.z - startPosition.z;
+
+				// parameter along the movement segment and along the border edge
+
+				const t = ( toStartX * edgeZ - toStartZ * edgeX ) / denominator;
+				const rawU = ( toStartX * movementZ - toStartZ * movementX ) / denominator;
+
+				// accept intersections at the start position too (the entity already stands on
+				// the border and moves further outside) as well as any intersection up to the end
+
+				if ( t < 0 || t > 1 ) continue;
+				if ( rawU < - 1e-10 || rawU > 1 + 1e-10 ) continue;
+
+				const u = MathUtils.clamp( rawU, 0, 1 );
+
+				if ( t < minParameter ) {
+
+					minParameter = t;
+					intersectionEdge = edge;
+					intersectionStart.copy( start );
+					intersectionEnd.copy( end );
+					intersectionParameter = u;
+
+				}
+
+			}
+
+			if ( intersectionEdge !== null ) {
+
+				// compute the intersection point on the border edge. A point on the border
+				// belongs to the navMesh so a subsequent containment test succeeds.
+
+				const point = movementIntersection.point;
+
+				point.copy( intersectionEnd ).sub( intersectionStart ).multiplyScalar( intersectionParameter ).add( intersectionStart );
+
+				movementIntersection.edge = intersectionEdge;
+
+			}
+
+			return intersectionEdge;
 
 		}
 
